@@ -5,7 +5,7 @@ description: Draw a diagram or chart in a Rex pane next to the conversation (D2 
 
 # Draw in a Rex pane
 
-Write diagram **source** and pipe it to `rex-draw`. It renders (dark theme, sketch mode, ELK), picks the layout direction that fits the pane best, and shows it in one reusable pane below the agent's pane. You only pay tokens for the source.
+Write diagram **source** and pipe it to `rex-draw`. It renders (dark theme, sketch mode, ELK) in both directions, picks the pane side (below or right of the agent's pane) and layout that show it largest, and reuses that one pane. It only moves the pane to the other side when that is clearly better; `--side right|below` forces a side. You only pay tokens for the source.
 
 ```bash
 cat <<'EOF' | rex-draw -          # D2 (default)
@@ -18,7 +18,7 @@ rex-draw --plain file.d2          # D2 without sketch mode (only if sketch hurts
 rex-draw --close                  # close the pane when the user is done
 ```
 
-It prints one line: `shown in … pane …`; `render error:` with the D2 error (fix the source and rerun, don't explain it to the user); or `… NOT visible` when the user's pane is zoomed/fullscreen in Rex — then tell the user to unzoom to see it.
+It prints one line: `shown in … pane …`; `render error:` with the D2 error (fix the source and rerun, don't explain it to the user); or `… NOT visible` when the user's pane is zoomed/fullscreen in Rex or they're on another tab — tell them in one line.
 
 ## Rules
 

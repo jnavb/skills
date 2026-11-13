@@ -5,10 +5,13 @@
   rex-draw --type vl -       read Vega-Lite JSON from stdin
   rex-draw --plain FILE      D2 without sketch mode
   rex-draw --new             force a new viewer pane
+  rex-draw --side right      put the pane right (or below) instead of choosing
   rex-draw --close           close this session's viewer pane
 
-D2 defaults: dark theme (200), sketch mode, ELK layout. The flipped direction
-(right/down) is also rendered and the one closer to the pane's shape wins.
+D2 defaults: dark theme (200), sketch mode, ELK layout. Both directions
+(right/down) are rendered and combined with both pane sides (below/right);
+the combination that shows the diagram largest wins. An open pane only moves
+sides when that is at least 25% bigger.
 Prints one line: where it was shown, or the render error.
 """
 import argparse, base64, fcntl, hashlib, json, os, re, select, shutil, signal
@@ -163,18 +166,21 @@ def img_size(path):
     return float(m.group(1)), float(m.group(2))
 
 
-def pick(imgs, info):
-    """Keep the variant drawn largest in the pane; rasterize an SVG at the size it is shown."""
-    pw, ph = (info["cols"] * info["cell_w"], (info["rows"] - 1) * info["cell_h"]) if info else (6000, 1600)
-    scale = [min(pw / w, ph / h) for w, h in map(img_size, imgs)]
-    best = max(range(len(imgs)), key=lambda i: scale[i])
-    chosen = imgs[best]
-    if chosen.endswith(".svg"):
-        png = chosen[:-4] + ".png"
-        zoom = min(max(scale[best], 0.75), 2.0)
-        subprocess.run(["rsvg-convert", "-z", f"{zoom:.2f}", chosen, "-o", png], check=True)
-        chosen = png
-    return chosen, best
+def rasterize(img, scale):
+    """Turn the chosen SVG into a PNG at about the size it is shown (sketch SVGs are slow to rasterize)."""
+    if not img.endswith(".svg"):
+        return img
+    png = img[:-4] + ".png"
+    zoom = min(max(scale, 0.75), 2.0)
+    subprocess.run(["rsvg-convert", "-z", f"{zoom:.2f}", img, "-o", png], check=True)
+    return png
+
+
+def choose(imgs, slots):
+    """Pick (side, variant) that shows the diagram largest. slots: {side: (px_w, px_h)}."""
+    sizes = [img_size(i) for i in imgs]
+    scores = {(side, i): min(pw / w, ph / h) for side, (pw, ph) in slots.items() for i, (w, h) in enumerate(sizes)}
+    return max(scores, key=scores.get), scores
 
 
 # ---------- pane management ----------
@@ -191,26 +197,43 @@ def pane_size(block):
     return json.loads(p.stdout) if p.returncode == 0 else {}
 
 
-def ensure_pane(d, force_new):
+def load_state(d):
     state = os.path.join(d, "pane.json")
-    info = json.load(open(state)) if os.path.exists(state) else {}
-    if info.get("block") and not force_new and pane_alive(info["block"]):
-        return info, False
-    if force_new and info.get("block"):
-        subprocess.run(["rex", "block", "close", info["block"]], capture_output=True)
-    p = subprocess.run(["rex", "split", "-b", os.environ["REX_BLOCK"], "--split=below", "--ratio", "50",
+    return json.load(open(state)) if os.path.exists(state) else {}
+
+
+def layout_slots(info, alive):
+    """Pixel size the viewer would get below or right of the agent's pane, splitting the space they share."""
+    me = pane_size(os.environ["REX_BLOCK"])
+    if not me.get("owner"):
+        return None
+    cols, rows = me["columns"], me["rows"]
+    if alive:  # give back the space the current viewer pane takes
+        pane = pane_size(info["block"])
+        if pane.get("owner"):
+            if info.get("side") == "right":
+                cols += pane["columns"] + 1
+            else:
+                rows += pane["rows"] + 1
+    cw, ch = me["cell_width_px"], me["cell_height_px"]
+    return {"below": (cols * cw, (rows // 2 - 2) * ch), "right": ((cols // 2 - 1) * cw, (rows - 1) * ch)}
+
+
+def open_pane(d, side):
+    state = os.path.join(d, "pane.json")
+    p = subprocess.run(["rex", "split", "-b", os.environ["REX_BLOCK"], f"--split={side}", "--ratio", "50",
                         "--focus=false", "--", sys.executable, os.path.abspath(__file__), "--view", d],
                        capture_output=True, text=True)
     if p.returncode:
         sys.exit("rex split failed: " + p.stderr.strip())
-    info = {"block": p.stdout.strip().splitlines()[-1]}
+    info = {"block": p.stdout.strip().splitlines()[-1], "side": side}
     json.dump(info, open(state, "w"))
     for _ in range(20):  # wait for the viewer to report its size
         time.sleep(0.1)
         cur = json.load(open(state))
         if "cols" in cur:
-            return cur, True
-    return info, True
+            return cur
+    return info
 
 
 def main():
@@ -219,6 +242,7 @@ def main():
     ap.add_argument("--type", choices=["d2", "vl", "png"])
     ap.add_argument("--plain", action="store_true")
     ap.add_argument("--new", action="store_true")
+    ap.add_argument("--side", choices=["below", "right"])
     ap.add_argument("--close", action="store_true")
     ap.add_argument("--view")
     ap.add_argument("-h", "--help", action="store_true")
@@ -248,28 +272,44 @@ def main():
         os.makedirs(work, exist_ok=True)
         pngs = render_d2(src, work, not a.plain) if kind == "d2" else render_vl(src, work)
     if not in_rex:
-        shutil.copy(pick(pngs, None)[0], os.path.join(d, "current.png"))
+        (_, idx), scores = choose(pngs, {"below": (6000, 1600)})
+        shutil.copy(rasterize(pngs[idx], scores[("below", idx)]), os.path.join(d, "current.png"))
         print(f"not in Rex: rendered to {os.path.join(d, 'current.png')}; draw it as text in the chat instead")
         return
-    info, new = ensure_pane(d, a.new)
-    hidden = not pane_size(info["block"]).get("owner")
-    if hidden:  # the viewer only has Rex's 80x24 default; guess from the agent's pane (split 50/50 below it)
-        me = pane_size(os.environ["REX_BLOCK"])
-        if me.get("owner"):
-            info = dict(info, cols=me["columns"], rows=me["rows"] // 2,
-                        cell_w=me["cell_width_px"], cell_h=me["cell_height_px"])
-    chosen, idx = pick(pngs, info if "cols" in info else None)
+    info = load_state(d)
+    alive = bool(info.get("block")) and pane_alive(info["block"])
+    if a.new and alive:
+        subprocess.run(["rex", "block", "close", info["block"]], capture_output=True)
+        alive = False
+    slots = layout_slots(info, alive) or {"below": (6000, 1600)}
+    if a.side:
+        slots = {a.side: slots.get(a.side, next(iter(slots.values())))}
+    (side, idx), scores = choose(pngs, slots)
+    if alive:
+        cur = info.get("side", "below")
+        best_here = max((v for (sd, _), v in scores.items() if sd == cur), default=0)
+        if side != cur and scores[(side, idx)] < 1.25 * best_here and not a.side:
+            # not worth moving the pane: keep its side, best layout for it
+            side, idx = cur, max((k for k in scores if k[0] == cur), key=scores.get)[1]
+        elif side != cur:
+            subprocess.run(["rex", "block", "close", info["block"]], capture_output=True)
+            alive = False
+    new = not alive
+    if new:
+        info = open_pane(d, side)
+    chosen = rasterize(pngs[idx], scores[(side, idx)])
     tmp = os.path.join(d, "current.tmp.png")
     shutil.copy(chosen, tmp)
     os.replace(tmp, os.path.join(d, "current.png"))
     w, h = png_size(chosen)
-    layout = f", layout variant {idx}" + (" (flipped)" if idx else "") if len(pngs) > 1 else ""
+    hidden = not pane_size(info["block"]).get("owner")
+    layout = f", {'flipped' if idx else 'as written'} layout" if len(pngs) > 1 else ""
+    where = f"{'new' if new else 'existing'} pane {side} ({w}x{h}{layout})"
     if hidden:
-        print(f"drawn in pane {info['block']} but it is NOT visible: tell the user their pane is probably "
-              f"zoomed/fullscreen in Rex; unzooming shows it ({w}x{h}{layout})")
+        print(f"drawn in {where} but it is NOT visible: tell the user their pane is probably zoomed/fullscreen "
+              f"in Rex or they are on another tab")
     else:
-        print(f"shown in {'new' if new else 'existing'} pane {info['block']} ({w}x{h}{layout})")
-
+        print(f"shown in {where}")
 
 if __name__ == "__main__":
     main()
