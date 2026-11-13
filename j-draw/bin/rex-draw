@@ -30,14 +30,15 @@ DARK_VL = {
 
 
 def session_dir():
-    sid = os.environ.get("REX_SESSION", "none")
-    d = os.path.join(CACHE, hashlib.sha1(sid.encode()).hexdigest()[:12])
+    # one viewer per agent pane, so agents in different tabs don't draw over each other
+    key = os.environ.get("REX_SESSION", "none") + os.environ.get("REX_BLOCK", "")
+    d = os.path.join(CACHE, hashlib.sha1(key.encode()).hexdigest()[:12])
     os.makedirs(d, exist_ok=True)
     return d
 
 
 def prune_cache(keep, days=7):
-    """Drop cache folders of Rex sessions not drawn in for a week."""
+    """Drop cache folders of agent panes not drawn in for a week."""
     cutoff = time.time() - days * 86400
     for name in os.listdir(CACHE):
         p = os.path.join(CACHE, name)
