@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""rex-draw: render a diagram and show it in a reusable Rex pane (kitty graphics).
+
+  rex-draw [FILE|-]          render D2 (default), Vega-Lite (.json) or show a .png
+  rex-draw --type vl -       read Vega-Lite JSON from stdin
+  rex-draw --plain FILE      D2 without sketch mode
+  rex-draw --new             force a new viewer pane
+  rex-draw --close           close this session's viewer pane
+
+D2 defaults: dark theme (200), sketch mode, ELK layout. The flipped direction
+(right/down) is also rendered and the one closer to the pane's shape wins.
+Prints one line: where it was shown, or the render error.
+"""
+import argparse, base64, fcntl, hashlib, json, os, re, select, shutil, signal
+import struct, subprocess, sys, termios, time, tty
+
+HOME = os.path.expanduser("~")
+CACHE = os.path.join(HOME, ".cache", "rex-draw")
+VENV_PY = os.path.join(HOME, ".local", "share", "rex-draw", "venv", "bin", "python")
+THEME = "200"
+DARK_VL = {
+    "background": "#1e1e2e", "view": {"stroke": None},
+    "axis": {"labelColor": "#bac2de", "titleColor": "#cdd6f4", "gridColor": "#313244", "domainColor": "#45475a"},
+    "title": {"color": "#cba6f7"}, "legend": {"labelColor": "#bac2de", "titleColor": "#cdd6f4"},
+    "range": {"category": ["#89b4fa", "#f5a3ff", "#a6e3a1", "#f9e2af", "#fab387", "#94e2d5"]},
+}
+
+
+def session_dir():
+    sid = os.environ.get("REX_SESSION", "none")
+    d = os.path.join(CACHE, hashlib.sha1(sid.encode()).hexdigest()[:12])
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def png_size(path):
+    return struct.unpack(">II", open(path, "rb").read(24)[16:24])
+
+
+# ---------- viewer (runs inside the pane) ----------
+
+def query_cell_px(fd):
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        os.write(1, b"\x1b[16t")
+        buf, end = b"", time.time() + 0.5
+        while time.time() < end and not buf.endswith(b"t"):
+            if select.select([fd], [], [], 0.05)[0]:
+                buf += os.read(fd, 64)
+        m = re.search(rb"\x1b\[6;(\d+);(\d+)t", buf)
+        return (int(m.group(2)), int(m.group(1))) if m else None
+    except Exception:
+        return None
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def viewer(d):
+    img, state = os.path.join(d, "current.png"), os.path.join(d, "pane.json")
+    time.sleep(0.4)  # Rex resizes the pane right after spawning it
+    cell = query_cell_px(sys.stdin.fileno()) or (17, 33)
+    shown = [0.0]
+
+    def draw(*_):
+        r, c, _, _ = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
+        info = json.load(open(state)) if os.path.exists(state) else {}
+        info.update(cols=c, rows=r, cell_w=cell[0], cell_h=cell[1])
+        json.dump(info, open(state, "w"))
+        out = "\x1b_Ga=d,d=I,i=7\x1b\\\x1b[2J\x1b[H"
+        if not os.path.exists(img):
+            sys.stdout.write(out + "\x1b[38;2;108;112;134mrex-draw: waiting for a diagram…\x1b[0m")
+            sys.stdout.flush()
+            return
+        w, h = png_size(img)
+        cols = c - 1
+        rows = int(h / w * cols * cell[0] / cell[1])
+        if rows > r - 1:
+            rows = r - 1
+            cols = max(1, int(w / h * rows * cell[1] / cell[0]))
+        data = base64.b64encode(open(img, "rb").read()).decode()
+        parts = [data[k:k + 4096] for k in range(0, len(data), 4096)]
+        for k, part in enumerate(parts):
+            head = f"a=T,f=100,i=7,c={cols},r={rows},q=2," if k == 0 else ""
+            out += f"\x1b_G{head}m={1 if k < len(parts) - 1 else 0};{part}\x1b\\"
+        sys.stdout.write(out + "\x1b[?25l")
+        sys.stdout.flush()
+        shown[0] = os.path.getmtime(img)
+
+    signal.signal(signal.SIGWINCH, draw)
+    draw()
+    while True:
+        time.sleep(0.25)
+        if os.path.exists(img) and os.path.getmtime(img) != shown[0]:
+            draw()
+
+
+# ---------- rendering ----------
+
+def render_d2(src, out_dir, sketch):
+    variants = [src]
+    m = re.search(r"^direction:\s*(right|down|left|up)\s*$", src, re.M)
+    if m:
+        flip = {"right": "down", "left": "down", "down": "right", "up": "right"}[m.group(1)]
+        variants.append(src[:m.start()] + f"direction: {flip}" + src[m.end():])
+    elif "sequence_diagram" not in src and "grid-" not in src:
+        variants.append("direction: right\n" + src)
+    pngs = []
+    for i, v in enumerate(variants):
+        d2f, svg, png = (os.path.join(out_dir, f"v{i}.{x}") for x in ("d2", "svg", "png"))
+        open(d2f, "w").write(v)
+        cmd = ["d2", "--theme", THEME, "--dark-theme", THEME, "--pad", "40", "--layout", "elk"]
+        if sketch:
+            cmd.append("--sketch")
+        p = subprocess.run(cmd + [d2f, svg], capture_output=True, text=True)
+        if p.returncode:
+            errs = [l for l in p.stderr.splitlines() if "err" in l.lower()] or p.stderr.splitlines()[-3:]
+            sys.exit("render error:\n" + "\n".join(re.sub(r"(failed to compile )?\S*v\d\.d2:\s*", "", l) for l in errs[:6]))
+        pngs.append(svg)
+    return pngs
+
+
+def render_vl(src, out_dir):
+    spec = json.loads(src)
+    cfg = spec.setdefault("config", {})
+    for k, v in DARK_VL.items():
+        cfg.setdefault(k, v)
+    spec_f, png = os.path.join(out_dir, "spec.json"), os.path.join(out_dir, "v0.png")
+    json.dump(spec, open(spec_f, "w"))
+    code = "import sys,vl_convert as v;open(sys.argv[2],'wb').write(v.vegalite_to_png(open(sys.argv[1]).read(),scale=2))"
+    p = subprocess.run([VENV_PY, "-c", code, spec_f, png], capture_output=True, text=True)
+    if p.returncode:
+        sys.exit("render error:\n" + p.stderr.strip().splitlines()[-1])
+    return [png]
+
+
+def img_size(path):
+    if path.endswith(".png"):
+        return png_size(path)
+    m = re.search(rb'viewBox="[-\d.]+ [-\d.]+ ([\d.]+) ([\d.]+)"', open(path, "rb").read(600))
+    return float(m.group(1)), float(m.group(2))
+
+
+def pick(imgs, info):
+    """Keep the variant drawn largest in the pane; rasterize an SVG at the size it is shown."""
+    pw, ph = (info["cols"] * info["cell_w"], (info["rows"] - 1) * info["cell_h"]) if info else (6000, 1600)
+    scale = [min(pw / w, ph / h) for w, h in map(img_size, imgs)]
+    best = max(range(len(imgs)), key=lambda i: scale[i])
+    chosen = imgs[best]
+    if chosen.endswith(".svg"):
+        png = chosen[:-4] + ".png"
+        zoom = min(max(scale[best], 0.75), 2.0)
+        subprocess.run(["rsvg-convert", "-z", f"{zoom:.2f}", chosen, "-o", png], check=True)
+        chosen = png
+    return chosen, best
+
+
+# ---------- pane management ----------
+
+def pane_alive(block):
+    p = subprocess.run(["rex", "block", "ls", "-s", os.environ["REX_SESSION"], "--json"], capture_output=True, text=True)
+    return p.returncode == 0 and f'"{block}"' in p.stdout
+
+
+def ensure_pane(d, force_new):
+    state = os.path.join(d, "pane.json")
+    info = json.load(open(state)) if os.path.exists(state) else {}
+    if info.get("block") and not force_new and pane_alive(info["block"]):
+        return info, False
+    if force_new and info.get("block"):
+        subprocess.run(["rex", "block", "close", info["block"]], capture_output=True)
+    p = subprocess.run(["rex", "split", "-b", os.environ["REX_BLOCK"], "--split=below", "--ratio", "50",
+                        "--focus=false", "--", sys.executable, os.path.abspath(__file__), "--view", d],
+                       capture_output=True, text=True)
+    if p.returncode:
+        sys.exit("rex split failed: " + p.stderr.strip())
+    info = {"block": p.stdout.strip().splitlines()[-1]}
+    json.dump(info, open(state, "w"))
+    for _ in range(20):  # wait for the viewer to report its size
+        time.sleep(0.1)
+        cur = json.load(open(state))
+        if "cols" in cur:
+            return cur, True
+    return info, True
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("file", nargs="?", default="-")
+    ap.add_argument("--type", choices=["d2", "vl", "png"])
+    ap.add_argument("--plain", action="store_true")
+    ap.add_argument("--new", action="store_true")
+    ap.add_argument("--close", action="store_true")
+    ap.add_argument("--view")
+    ap.add_argument("-h", "--help", action="store_true")
+    a = ap.parse_args()
+    if a.help:
+        print(__doc__.strip())
+        return
+    if a.view:
+        return viewer(a.view)
+    in_rex = os.environ.get("REX_BLOCK") and shutil.which("rex")
+    d = session_dir() if in_rex else os.path.join(CACHE, "no-rex")
+    os.makedirs(d, exist_ok=True)
+    if a.close:
+        info = json.load(open(os.path.join(d, "pane.json"))) if os.path.exists(os.path.join(d, "pane.json")) else {}
+        if info.get("block"):
+            subprocess.run(["rex", "block", "close", info["block"]], capture_output=True)
+        print("closed")
+        return
+    kind = a.type or {".json": "vl", ".png": "png"}.get(os.path.splitext(a.file)[1], "d2")
+    if kind == "png":
+        pngs = [a.file]
+    else:
+        src = sys.stdin.read() if a.file == "-" else open(a.file).read()
+        work = os.path.join(d, "work")
+        os.makedirs(work, exist_ok=True)
+        pngs = render_d2(src, work, not a.plain) if kind == "d2" else render_vl(src, work)
+    if not in_rex:
+        shutil.copy(pick(pngs, None)[0], os.path.join(d, "current.png"))
+        print(f"not in Rex: rendered to {os.path.join(d, 'current.png')}; draw it as text in the chat instead")
+        return
+    info, new = ensure_pane(d, a.new)
+    chosen, idx = pick(pngs, info if "cols" in info else None)
+    tmp = os.path.join(d, "current.tmp.png")
+    shutil.copy(chosen, tmp)
+    os.replace(tmp, os.path.join(d, "current.png"))
+    w, h = png_size(chosen)
+    layout = f", layout variant {idx}" + (" (flipped)" if idx else "") if len(pngs) > 1 else ""
+    print(f"shown in {'new' if new else 'existing'} pane {info['block']} ({w}x{h}{layout})")
+
+
+if __name__ == "__main__":
+    main()
