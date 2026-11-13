@@ -18,7 +18,7 @@ rex-draw --plain file.d2          # D2 without sketch mode (only if sketch hurts
 rex-draw --close                  # close the pane when the user is done
 ```
 
-It prints one line: `shown in … pane …`, or `render error:` with the D2 error. Fix the source and rerun; don't explain the error to the user.
+It prints one line: `shown in … pane …`; `render error:` with the D2 error (fix the source and rerun, don't explain it to the user); or `… NOT visible` when the user's pane is zoomed/fullscreen in Rex — then tell the user to unzoom to see it.
 
 ## Rules
 

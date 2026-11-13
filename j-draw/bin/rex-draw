@@ -77,12 +77,16 @@ def query_cell_px(fd):
 def viewer(d):
     img, state = os.path.join(d, "current.png"), os.path.join(d, "pane.json")
     time.sleep(0.4)  # Rex resizes the pane right after spawning it
-    cell = query_cell_px(sys.stdin.fileno()) or (17, 33)
+    cell = list(query_cell_px(sys.stdin.fileno()) or (17, 33))
     shown = [0.0]
 
     def draw(*_):
         r, c, _, _ = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
         info = json.load(open(state)) if os.path.exists(state) else {}
+        # cells measured while the pane was hidden are Rex's defaults; ask Rex again each redraw
+        rex = pane_size(info["block"]) if info.get("block") else {}
+        if rex.get("owner") and rex.get("cell_width_px"):
+            cell[:] = [rex["cell_width_px"], rex["cell_height_px"]]
         info.update(cols=c, rows=r, cell_w=cell[0], cell_h=cell[1])
         json.dump(info, open(state, "w"))
         out = "\x1b_Ga=d,d=I,i=7\x1b\\\x1b[2J\x1b[H"
@@ -180,6 +184,13 @@ def pane_alive(block):
     return p.returncode == 0 and f'"{block}"' in p.stdout
 
 
+def pane_size(block):
+    """Rex's view of a pane: size and owner. No owner = no client is displaying it."""
+    args = json.dumps({"session_id": os.environ["REX_SESSION"], "block_id": block, "method": "size"})
+    p = subprocess.run(["rex", "api", "call", "block.method", args], capture_output=True, text=True)
+    return json.loads(p.stdout) if p.returncode == 0 else {}
+
+
 def ensure_pane(d, force_new):
     state = os.path.join(d, "pane.json")
     info = json.load(open(state)) if os.path.exists(state) else {}
@@ -241,13 +252,23 @@ def main():
         print(f"not in Rex: rendered to {os.path.join(d, 'current.png')}; draw it as text in the chat instead")
         return
     info, new = ensure_pane(d, a.new)
+    hidden = not pane_size(info["block"]).get("owner")
+    if hidden:  # the viewer only has Rex's 80x24 default; guess from the agent's pane (split 50/50 below it)
+        me = pane_size(os.environ["REX_BLOCK"])
+        if me.get("owner"):
+            info = dict(info, cols=me["columns"], rows=me["rows"] // 2,
+                        cell_w=me["cell_width_px"], cell_h=me["cell_height_px"])
     chosen, idx = pick(pngs, info if "cols" in info else None)
     tmp = os.path.join(d, "current.tmp.png")
     shutil.copy(chosen, tmp)
     os.replace(tmp, os.path.join(d, "current.png"))
     w, h = png_size(chosen)
     layout = f", layout variant {idx}" + (" (flipped)" if idx else "") if len(pngs) > 1 else ""
-    print(f"shown in {'new' if new else 'existing'} pane {info['block']} ({w}x{h}{layout})")
+    if hidden:
+        print(f"drawn in pane {info['block']} but it is NOT visible: tell the user their pane is probably "
+              f"zoomed/fullscreen in Rex; unzooming shows it ({w}x{h}{layout})")
+    else:
+        print(f"shown in {'new' if new else 'existing'} pane {info['block']} ({w}x{h}{layout})")
 
 
 if __name__ == "__main__":
