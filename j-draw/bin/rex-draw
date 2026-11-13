@@ -33,6 +33,24 @@ def session_dir():
     return d
 
 
+def prune_cache(keep, days=7):
+    """Drop cache folders of Rex sessions not drawn in for a week."""
+    cutoff = time.time() - days * 86400
+    for name in os.listdir(CACHE):
+        p = os.path.join(CACHE, name)
+        if p != keep and os.path.isdir(p) and os.path.getmtime(p) < cutoff:
+            shutil.rmtree(p, ignore_errors=True)
+
+
+def check_deps(kind):
+    need = {"d2": ["d2", "rsvg-convert"], "vl": [], "png": []}[kind]
+    missing = [t for t in need if not shutil.which(t)]
+    if missing:
+        sys.exit(f"missing {', '.join(missing)}: run ~/fun/skills/j-draw/setup.sh (or brew install d2 librsvg)")
+    if kind == "vl" and not os.path.exists(VENV_PY):
+        sys.exit("missing Vega-Lite renderer: run ~/fun/skills/j-draw/setup.sh")
+
+
 def png_size(path):
     return struct.unpack(">II", open(path, "rb").read(24)[16:24])
 
@@ -208,7 +226,9 @@ def main():
             subprocess.run(["rex", "block", "close", info["block"]], capture_output=True)
         print("closed")
         return
+    prune_cache(d)
     kind = a.type or {".json": "vl", ".png": "png"}.get(os.path.splitext(a.file)[1], "d2")
+    check_deps(kind)
     if kind == "png":
         pngs = [a.file]
     else:

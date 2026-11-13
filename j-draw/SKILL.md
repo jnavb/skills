@@ -1,6 +1,6 @@
 ---
 name: j-draw
-description: Draw a diagram or chart in a Rex pane next to the conversation (D2 sketch, dark, kitty graphics). Use when the user says "draw", "diagram", "visualize", "show me", asks for a picture of an architecture, flow, states, a design board, or numbers — or when an explanation would be clearer as a picture.
+description: Draw a diagram or chart in a Rex pane next to the conversation (D2 sketch, dark, kitty graphics). Use when the user asks to draw, diagram, sketch or visualize something (architecture, flow, sequence, states, a design board, a chart of numbers), or when a long explanation would be clearer as a picture.
 ---
 
 # Draw in a Rex pane
