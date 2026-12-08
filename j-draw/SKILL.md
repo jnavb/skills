@@ -26,6 +26,7 @@ It prints one line: `shown in … pane …`; `render error:` with the D2 error (
 - **Don't look at the render** (reading the PNG costs ~1.5k tokens). Only check a low-res copy if the user reports a problem or it's a new kind of diagram you haven't drawn before.
 - **Keep it readable:** ~12 boxes max. Bigger → an overview plus separate detail diagrams, drawn one after another.
 - Say in one line what you drew; don't describe the picture back.
+- The pane zooms with the mouse: wheel/trackpad scroll zooms at the cursor, drag pans, double-click fits (keys `+`/`-`/`hjkl`/`0` only if the pane has keyboard focus). Mention it only if a diagram is dense or they ask.
 - Outside Rex, `rex-draw` says so: draw it as Unicode text in the chat instead.
 - It can be real code or a design board / idea — your call. If it describes existing code, base it on what you've read; say if parts are guesses.
 

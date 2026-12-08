@@ -31,7 +31,7 @@ DARK_VL = {
 
 def session_dir():
     # one viewer per agent pane, so agents in different tabs don't draw over each other
-    key = os.environ.get("REX_SESSION", "none") + os.environ.get("REX_BLOCK", "")
+    key = (rex_session() or "none") + os.environ.get("REX_BLOCK", "")
     d = os.path.join(CACHE, hashlib.sha1(key.encode()).hexdigest()[:12])
     os.makedirs(d, exist_ok=True)
     return d
@@ -78,47 +78,282 @@ def query_cell_px(fd):
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
-def viewer(d):
-    img, state = os.path.join(d, "current.png"), os.path.join(d, "pane.json")
-    time.sleep(0.4)  # Rex resizes the pane right after spawning it
-    cell = list(query_cell_px(sys.stdin.fileno()) or (17, 33))
-    shown = [0.0]
+HINT = "pinch, ⌘+/⌘- or scroll: zoom · drag: pan · double-click: fit"
+BG = (30, 30, 46)  # #1e1e2e, D2's dark theme background
 
-    def draw(*_):
+
+def viewer(d):
+    """Show the diagram fitted to the pane. Zoom and pan cut the view out of a high-res render kept in memory.
+
+    Mouse first: a click in Rex may not move keyboard focus to this pane, so wheel, drag and double-click do
+    everything and keys are extra."""
+    img, svg, state = (os.path.join(d, f) for f in ("current.png", "current.svg", "pane.json"))
+    base_png, log = os.path.join(d, "base.png"), os.path.join(d, "input.log")
+    debug = lambda: os.environ.get("REX_DRAW_DEBUG") or os.path.exists(os.path.join(d, "debug"))
+    time.sleep(0.4)  # Rex resizes the pane right after spawning it
+    fd = sys.stdin.fileno()
+    cell = list(query_cell_px(fd) or (17, 33))
+    try:
+        from PIL import Image
+    except ImportError:
+        Image = None
+    v = {"z": 1.0, "cx": 0.0, "cy": 0.0, "shown": 0.0, "dirty": True, "measure": True, "drag": None,
+         "geom": None, "base": None, "base_proc": None, "preview": None, "placed": None, "click": 0.0,
+         "fmt": "raw", "mouse": None}
+
+    def say(msg):
+        if debug():
+            open(log, "a").write(f"{time.strftime('%T')} {msg}\n")
+
+    def pane():
         r, c, _, _ = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
+        return r, c
+
+    def natural():
+        """Size of the diagram in its own units: the SVG's, or the PNG's for charts."""
+        return img_size(svg) if v["svg"] else png_size(img)
+
+    def start_base():
+        """New diagram: the fitted PNG is the instant preview; a sharp high-res base renders in the background."""
+        if v["base_proc"]:
+            v["base_proc"].kill()
+        v["svg"] = os.path.exists(svg) and os.path.getmtime(svg) >= os.path.getmtime(img) - 5
+        v.update(base=None, base_proc=None, preview=None)
+        if not Image:
+            return
+        w, h = natural()
+        im = Image.open(img).convert("RGB")
+        v["preview"] = (im, im.size[0] / w)
+        if not v["svg"]:  # a chart is only a PNG
+            v["base"] = v["preview"]
+            return
+        # 8x the diagram's size is plenty; stay inside cairo's 32767 px and ~80 Mpx of memory
+        k = min(8.0, 30000 / max(w, h), (80e6 / (w * h)) ** 0.5)
+        v["base_proc"] = subprocess.Popen(["rsvg-convert", "-z", f"{k:.4f}", "-b", "#1e1e2e", svg, "-o", base_png + ".tmp"],
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def poll_base():
+        p = v["base_proc"]
+        if p and p.poll() is not None:
+            v["base_proc"] = None
+            if p.returncode == 0:
+                os.replace(base_png + ".tmp", base_png)
+                im = Image.open(base_png).convert("RGB")
+                v["base"] = (im, im.size[0] / natural()[0])
+                say(f"base ready {im.size}")
+                if v["z"] > 1.0:
+                    v["dirty"] = True
+
+    def measure():
+        """Cell size from Rex (the terminal's own answer is wrong while the pane is hidden); only on resize."""
+        r, c = pane()
         info = json.load(open(state)) if os.path.exists(state) else {}
-        # cells measured while the pane was hidden are Rex's defaults; ask Rex again each redraw
         rex = pane_size(info["block"]) if info.get("block") else {}
+        g = v["geom"]
+        for _ in range(3):  # Rex may report the new columns before the new cell size
+            if not (g and rex.get("cell_width_px") == cell[0] and c != g["c"]):
+                break
+            time.sleep(0.06)
+            rex = pane_size(info["block"])
+        old = list(cell)
         if rex.get("owner") and rex.get("cell_width_px"):
             cell[:] = [rex["cell_width_px"], rex["cell_height_px"]]
         info.update(cols=c, rows=r, cell_w=cell[0], cell_h=cell[1])
         json.dump(info, open(state, "w"))
-        out = "\x1b_Ga=d,d=I,i=7\x1b\\\x1b[2J\x1b[H"
+        if g and cell[0] != old[0]:
+            # pinch / ⌘+ / ⌘- in Rex zoom the pane's font: same pixel area, other cell size. Rex keeps those
+            # gestures, so treat them as zooming the diagram by the same ratio.
+            pw, ph = max(1, c - 1) * cell[0], max(1, r - 1) * cell[1]
+            if abs(pw - g["pw"]) < 0.08 * g["pw"] and abs(ph - g["ph"]) < 0.08 * g["ph"]:
+                v["geom"] = geometry()
+                zoom(cell[0] / old[0])  # pinch sends no pointer position: zoom on the centre
+                say(f"font zoom {old} -> {cell} => z {v['z']:.2f}")
+
+    def geometry():
+        r, c = pane()
+        cols, rows = max(1, c - 1), max(1, r - 1)
+        w, h = natural()
+        pw, ph = cols * cell[0], rows * cell[1]
+        return dict(r=r, c=c, cols=cols, rows=rows, pw=pw, ph=ph, w=w, h=h, fit=min(pw / w, ph / h))
+
+    def clamp(g):
+        s = g["fit"] * v["z"]
+        for k, size, px in (("cx", g["w"], g["pw"]), ("cy", g["h"], g["ph"])):
+            half = px / s / 2
+            v[k] = size / 2 if half * 2 >= size else min(max(v[k], half), size - half)
+
+    def view_image(g):
+        """The pane's whole view as an image: the diagram at the current zoom, centred on (cx, cy)."""
+        s = g["fit"] * v["z"]
+        im, k = v["base"] or v["preview"]
+        pw, ph = g["pw"], g["ph"]
+        x0, y0 = v["cx"] - pw / s / 2, v["cy"] - ph / s / 2
+        ux0, uy0 = max(0.0, x0), max(0.0, y0)
+        ux1, uy1 = min(g["w"], x0 + pw / s), min(g["h"], y0 + ph / s)
+        box = (ux0 * k, uy0 * k, min(ux1 * k, im.size[0]), min(uy1 * k, im.size[1]))
+        size = (max(1, round((ux1 - ux0) * s)), max(1, round((uy1 - uy0) * s)))
+        canvas = Image.new("RGB", (pw, ph), BG)
+        canvas.paste(im.resize(size, Image.BILINEAR, box=box, reducing_gap=2.0), (round((ux0 - x0) * s), round((uy0 - y0) * s)))
+        return canvas
+
+    def graphic(cols, rows, png=None, image=None):
+        """Kitty graphics command that replaces image 7 in place (no clear, no delete: no blank frame)."""
+        if image is not None and v["fmt"] == "raw":  # raw pixels + zlib: ~4x faster to encode than PNG
+            import zlib
+            data, head = zlib.compress(image.tobytes(), 1), f"f=24,o=z,s={image.size[0]},v={image.size[1]},"
+        else:
+            if image is not None:
+                import io
+                buf = io.BytesIO()
+                image.save(buf, "PNG", compress_level=1)
+                png = buf.getvalue()
+            data, head = png, "f=100,"
+        data = base64.b64encode(data).decode()
+        parts = [data[k:k + 4096] for k in range(0, len(data), 4096)]
+        out = "\x1b[H"
+        if (cols, rows) != v["placed"]:  # a smaller image than before: drop the old one so no edge stays behind
+            out = "\x1b_Ga=d,d=I,i=7,q=2\x1b\\\x1b[2J\x1b[H"
+            v["placed"] = (cols, rows)
+        for n, part in enumerate(parts):
+            first = f"a=T,{head}i=7,p=1,c={cols},r={rows},C=1,q=2," if n == 0 else ""
+            out += f"\x1b_G{first}m={1 if n < len(parts) - 1 else 0};{part}\x1b\\"
+        return out
+
+    def status(g, text):
+        text = text if len(text) < g["c"] else text[:g["c"] - 2] + "…"
+        return f"\x1b[{g['r']};1H\x1b[2K\x1b[38;2;108;112;134m{text}\x1b[0m\x1b[?25l"
+
+    def draw():
+        t0 = time.time()
+        if v["measure"]:
+            v["measure"] = False
+            measure()
         if not os.path.exists(img):
-            sys.stdout.write(out + "\x1b[38;2;108;112;134mrex-draw: waiting for a diagram…\x1b[0m")
+            sys.stdout.write("\x1b[2J\x1b[H\x1b[38;2;108;112;134mrex-draw: waiting for a diagram…\x1b[0m")
             sys.stdout.flush()
             return
-        w, h = png_size(img)
-        cols = c - 1
-        rows = int(h / w * cols * cell[0] / cell[1])
-        if rows > r - 1:
-            rows = r - 1
-            cols = max(1, int(w / h * rows * cell[1] / cell[0]))
-        data = base64.b64encode(open(img, "rb").read()).decode()
-        parts = [data[k:k + 4096] for k in range(0, len(data), 4096)]
-        for k, part in enumerate(parts):
-            head = f"a=T,f=100,i=7,c={cols},r={rows},q=2," if k == 0 else ""
-            out += f"\x1b_G{head}m={1 if k < len(parts) - 1 else 0};{part}\x1b\\"
-        sys.stdout.write(out + "\x1b[?25l")
+        g = v["geom"] = geometry()
+        if not (v["base"] or v["preview"]):  # no Pillow: plain fitted PNG, no zoom
+            w, h = png_size(img)
+            cols = g["cols"]
+            rows = int(h / w * cols * cell[0] / cell[1])
+            if rows > g["rows"]:
+                rows = g["rows"]
+                cols = max(1, int(w / h * rows * cell[1] / cell[0]))
+            g["fit_cols"] = cols
+            out = graphic(cols, rows, png=open(img, "rb").read()) + status(g, "fit · " + HINT)
+        else:
+            clamp(g)
+            key = (v["z"], v["cx"], v["cy"], g["pw"], g["ph"], id(v["base"] or v["preview"]))
+            if key == v.get("last"):
+                return  # nothing changed (e.g. scrolling out at fit)
+            v["last"] = key
+            note = "" if v["base"] or v["z"] <= 1.0 else " · sharpening…"
+            label = "fit" if v["z"] <= 1.0 else f"{v['z']:.1f}×"
+            out = graphic(g["cols"], g["rows"], image=view_image(g)) + status(g, f"{label}{note} · " + HINT)
+        # one synchronized update: Rex shows the finished frame or the old one, never something in between
+        sys.stdout.write("\x1b[?2026h" + out + "\x1b[?2026l")
         sys.stdout.flush()
-        shown[0] = os.path.getmtime(img)
+        say(f"draw z={v['z']:.2f} {len(out) // 1024} KB {time.time() - t0:.3f}s")
 
-    signal.signal(signal.SIGWINCH, draw)
-    draw()
+    def zoom(factor, mx=None, my=None):
+        """Zoom by factor, keeping the diagram point under the mouse (pane pixels) where it is."""
+        g = v["geom"]
+        if not g or not (v["base"] or v["preview"]):
+            return
+        if mx is None or not (0 <= mx < g["pw"] and 0 <= my < g["ph"]):
+            mx, my = g["pw"] / 2, g["ph"] / 2
+        s = g["fit"] * v["z"]
+        px, py = v["cx"] + (mx - g["pw"] / 2) / s, v["cy"] + (my - g["ph"] / 2) / s
+        v["z"] = min(max(v["z"] * factor, 1.0), 40.0)
+        s2 = g["fit"] * v["z"]
+        v["cx"], v["cy"] = px - (mx - g["pw"] / 2) / s2, py - (my - g["ph"] / 2) / s2
+        v["dirty"] = True
+
+    def pan(dx_px, dy_px):
+        g = v["geom"]
+        if g and v["z"] > 1.0:
+            s = g["fit"] * v["z"]
+            v["cx"] += dx_px / s
+            v["cy"] += dy_px / s
+            v["dirty"] = True
+
+    def fit():
+        v["z"], v["cx"], v["cy"], v["dirty"] = 1.0, 0.0, 0.0, True
+
+    def handle(buf):
+        """Apply input; returns the unparsed tail (an escape sequence cut off at the end of the read)."""
+        g = v["geom"] or {"pw": 800, "ph": 800}
+        keys = {"+": lambda: zoom(1.5), "=": lambda: zoom(1.5), "-": lambda: zoom(1 / 1.5), "_": lambda: zoom(1 / 1.5),
+                "h": lambda: pan(-g["pw"] / 4, 0), "l": lambda: pan(g["pw"] / 4, 0),
+                "k": lambda: pan(0, -g["ph"] / 4), "j": lambda: pan(0, g["ph"] / 4), "0": fit}
+        arrows = {"A": "k", "B": "j", "C": "l", "D": "h"}
+        i = 0
+        while i < len(buf):
+            rest = buf[i:]
+            m = re.match(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])", rest)
+            if m:  # SGR mouse, pixel coordinates (mode 1016)
+                b, mx, my, release = int(m.group(1)), int(m.group(2)) - 1, int(m.group(3)) - 1, m.group(4) == "m"
+                v["mouse"] = (mx, my)
+                if b & 64:
+                    zoom(1.04 if b & 3 in (0, 2) else 1 / 1.04, mx, my)  # trackpads send many small steps
+                elif b & 32:
+                    if v["drag"]:
+                        pan(v["drag"][0] - mx, v["drag"][1] - my)
+                        v["drag"] = (mx, my)
+                elif (b & 3) == 0 and not release:
+                    now = time.time()
+                    if now - v["click"] < 0.4:
+                        fit()
+                    v["click"], v["drag"] = now, (mx, my)
+                elif release:
+                    v["drag"] = None
+                i += m.end()
+                continue
+            m = re.match(r"\x1b[\[O]([ABCD])", rest)
+            if m:
+                keys[arrows[m.group(1)]]()
+                i += m.end()
+                continue
+            if rest.startswith("\x1b") and len(rest) < 32 and not re.search(r"[A-Za-z~]", rest[1:]):
+                return rest  # incomplete escape sequence: keep it for the next read
+            if rest[0] in keys:
+                keys[rest[0]]()
+            i += 1
+        return ""
+
+    def on_winch(*_):
+        v["dirty"] = v["measure"] = True
+
+    tty.setcbreak(fd)
+    sys.stdout.write("\x1b[?1002h\x1b[?1006h\x1b[?1016h")  # mouse buttons, drag, wheel; SGR with pixel positions
+    sys.stdout.flush()
+    signal.signal(signal.SIGWINCH, on_winch)
+    v["svg"] = False
+    pending = ""
     while True:
-        time.sleep(0.25)
-        if os.path.exists(img) and os.path.getmtime(img) != shown[0]:
+        if os.path.exists(img) and os.path.getmtime(img) != v["shown"]:
+            time.sleep(0.05)  # let rex-draw finish writing current.svg/png
+            v.update(shown=os.path.getmtime(img), z=1.0, cx=0.0, cy=0.0, dirty=True, measure=True, last=None)  # new diagram: back to fit
+            start_base()
+        poll_base()
+        if v["dirty"]:
+            v["dirty"] = False
             draw()
+        try:
+            ready = select.select([fd], [], [], 0.1)[0]
+        except InterruptedError:
+            continue
+        if not ready:
+            continue
+        # read what's there plus anything arriving in the next 25 ms, then draw: a long trackpad
+        # gesture shows progress every frame instead of only once it stops
+        buf, until = pending + os.read(fd, 65536).decode(errors="ignore"), time.time() + 0.025
+        while time.time() < until and select.select([fd], [], [], max(0, until - time.time()))[0]:
+            buf += os.read(fd, 65536).decode(errors="ignore")
+        before = v["z"]
+        pending = handle(buf)
+        say(f"in z {before:.2f}->{v['z']:.2f} {buf[:120]!r}{'…' if len(buf) > 120 else ''}")
 
 
 # ---------- rendering ----------
@@ -186,14 +421,23 @@ def choose(imgs, slots):
 
 # ---------- pane management ----------
 
+def rex_session():
+    """Rex no longer exports REX_SESSION in every shell; ask Rex for this block's session."""
+    if not os.environ.get("REX_SESSION"):
+        p = subprocess.run(["rex", "whoami", "--json"], capture_output=True, text=True)
+        sid = json.loads(p.stdout).get("session_id") if p.returncode == 0 else None
+        if sid:
+            os.environ["REX_SESSION"] = sid
+    return os.environ.get("REX_SESSION", "")
+
 def pane_alive(block):
-    p = subprocess.run(["rex", "block", "ls", "-s", os.environ["REX_SESSION"], "--json"], capture_output=True, text=True)
+    p = subprocess.run(["rex", "block", "ls", "-s", rex_session(), "--json"], capture_output=True, text=True)
     return p.returncode == 0 and f'"{block}"' in p.stdout
 
 
 def pane_size(block):
     """Rex's view of a pane: size and owner. No owner = no client is displaying it."""
-    args = json.dumps({"session_id": os.environ["REX_SESSION"], "block_id": block, "method": "size"})
+    args = json.dumps({"session_id": rex_session(), "block_id": block, "method": "size"})
     p = subprocess.run(["rex", "api", "call", "block.method", args], capture_output=True, text=True)
     return json.loads(p.stdout) if p.returncode == 0 else {}
 
@@ -223,7 +467,8 @@ def layout_slots(info, alive):
 def open_pane(d, side):
     state = os.path.join(d, "pane.json")
     p = subprocess.run(["rex", "split", "-b", os.environ["REX_BLOCK"], f"--split={side}", "--ratio", "50",
-                        "--focus=false", "--", sys.executable, os.path.abspath(__file__), "--view", d],
+                        "--focus=false", "--", VENV_PY if os.path.exists(VENV_PY) else sys.executable,
+                        os.path.abspath(__file__), "--view", d],
                        capture_output=True, text=True)
     if p.returncode:
         sys.exit("rex split failed: " + p.stderr.strip())
@@ -299,6 +544,12 @@ def main():
     if new:
         info = open_pane(d, side)
     chosen = rasterize(pngs[idx], scores[(side, idx)])
+    cur_svg = os.path.join(d, "current.svg")
+    if pngs[idx].endswith(".svg"):
+        shutil.copy(pngs[idx], cur_svg + ".tmp")
+        os.replace(cur_svg + ".tmp", cur_svg)
+    elif os.path.exists(cur_svg):
+        os.remove(cur_svg)
     tmp = os.path.join(d, "current.tmp.png")
     shutil.copy(chosen, tmp)
     os.replace(tmp, os.path.join(d, "current.png"))
